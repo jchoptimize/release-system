@@ -3,7 +3,16 @@
 # CLAUDE.md
 
 `AGENTS.md` is upstream's (Akeeba's) agent guide and is imported above unchanged. This file holds only what this fork
-adds on top of it, so that merging from `upstream` never conflicts here.
+adds on top of it, so that merging from `upstream` never conflicts here. Where the two disagree, this file wins.
+
+## Overrides of AGENTS.md
+
+- **Commits and tags: ignore AGENTS.md's "Git: commit and tag outside the sandbox".** That section describes Akeeba's
+  1Password signing setup, which this fork does not use. Commit and tag with the repository's own git configuration,
+  sandboxed like any other command, and do not force or forbid signing either way (no `-S`, no `--no-gpg-sign`).
+- **Memory: ignore AGENTS.md's "Recording new memories".** Record memories for this fork in Claude Code's own memory,
+  as usual. `.claude/memory/` is upstream's: still read its files when their triggers in AGENTS.md match, but do not
+  add to or edit them, since every change there would conflict on the next merge from `upstream`.
 
 ## Joomla changelogs
 
