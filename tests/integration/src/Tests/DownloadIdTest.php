@@ -11,6 +11,7 @@ defined('_JEXEC') or die;
 
 use Akeeba\ARS\IntegrationTest\AbstractE2ETestCase;
 use Akeeba\ARS\IntegrationTest\Engine\Response;
+use Akeeba\ARS\IntegrationTest\Engine\Surfer;
 use PHPUnit\Framework\Attributes\Group;
 
 /**
@@ -283,6 +284,178 @@ class DownloadIdTest extends AbstractE2ETestCase
 			static::$fixtures->file('secretFile')['sentinel'],
 			$response,
 			'The request was refused, but the secret file contents came back anyway.'
+		);
+	}
+
+	/**
+	 * A refused `update.download` is refused properly: HTTP 403, not a crash in the denial logger, no file
+	 * bytes, and a log entry for the denial (gh-255).
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	public function testDeniedUpdateStreamDownloadIsRefusedWith403AndLogged(): void
+	{
+		$itemId    = static::$fixtures->itemId('restrictedFile');
+		$lastLogId = (int) ($this->db()->row('SELECT MAX(`id`) AS `id` FROM `#__ars_log`')['id'] ?? 0);
+		$response  = $this->downloadRestrictedStreamWithDlid($this->guest(), static::$fixtures->dlid('client'));
+
+		$this->assertStatus(403, $response, 'A refused update stream download did not answer with HTTP 403.');
+		$this->assertBodyNotContains(
+			static::$fixtures->file('restrictedFile')['sentinel'],
+			$response,
+			'The request was refused, but the file contents came back anyway.'
+		);
+
+		$logRow = $this->db()->row(
+			'SELECT `user_id`, `authorized` FROM `#__ars_log` WHERE `item_id` = ? AND `id` > ? ORDER BY `id` DESC LIMIT 1',
+			[$itemId, $lastLogId]
+		);
+
+		$this->assertIsArray($logRow, 'No download log entry was written for the refused update stream download.');
+		$this->assertSame(0, (int) $logRow['authorized'], 'The refused download was not logged as a denial.');
+		$this->assertSame(
+			static::$fixtures->userId('client'),
+			(int) $logRow['user_id'],
+			'The denial was not attributed to the owner of the Download ID.'
+		);
+	}
+
+	/**
+	 * A Download ID authenticates one request only. After a refused `update.download` the session cookie
+	 * from that response must not be logged in as the Download ID's owner (gh-255).
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	public function testDeniedUpdateStreamDownloadLeavesNoLoggedInSession(): void
+	{
+		$surfer = $this->guest();
+
+		$this->downloadRestrictedStreamWithDlid($surfer, static::$fixtures->dlid('client'));
+
+		$this->assertSessionIsGuest($surfer);
+	}
+
+	/**
+	 * The allowed counterpart: `update.download` serves the file to an entitled Download ID, and does not
+	 * leave a logged-in session behind either.
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	public function testAllowedUpdateStreamDownloadServesTheFileAndLeavesNoLoggedInSession(): void
+	{
+		$surfer   = $this->guest();
+		$response = $this->downloadRestrictedStreamWithDlid($surfer, static::$fixtures->dlid('subscriber'));
+
+		$this->assertStatus(200, $response, 'An entitled Download ID could not download through the update stream.');
+		$this->assertBodyContains(
+			static::$fixtures->file('restrictedFile')['sentinel'],
+			$response,
+			'The download was reported as successful but the file contents are missing.'
+		);
+		$this->assertSessionIsGuest($surfer);
+	}
+
+	/**
+	 * Hanging up in the middle of a download must not leave the session cookie logged in as the Download
+	 * ID's owner. PHP normally stops the script when the client goes away, which would skip the logout.
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	public function testInterruptedDownloadLeavesNoLoggedInSession(): void
+	{
+		$path = static::$config->getSiteRoot() . '/' . static::$fixtures->file('publicFile')['relative'];
+
+		clearstatcache();
+		$originalSize = filesize($path);
+
+		// The file must be far bigger than every buffer between PHP and us, so we hang up while it is being sent.
+		$this->resizeFile($path, 256 * 1048576);
+
+		try
+		{
+			$surfer   = $this->guest();
+			$response = $surfer->getAndDisconnect($this->siteUrl([
+				'view'    => 'item',
+				'task'    => 'download',
+				'format'  => 'raw',
+				'item_id' => static::$fixtures->itemId('publicFile'),
+				'dlid'    => static::$fixtures->dlid('client'),
+			]));
+
+			$this->assertStatus(200, $response, 'The download did not start, so there was nothing to interrupt.');
+			$this->assertNotNull($response->error, 'The download completed; it was not interrupted.');
+
+			// Give the server a moment to notice that we are gone and finish the request.
+			sleep(3);
+
+			$this->assertSessionIsGuest($surfer);
+		}
+		finally
+		{
+			$this->resizeFile($path, $originalSize);
+		}
+	}
+
+	/**
+	 * Grow or shrink a file in place, keeping the content which fits in the new size.
+	 *
+	 * @param   string  $path  The file to resize.
+	 * @param   int     $size  The new size in bytes.
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	private function resizeFile(string $path, int $size): void
+	{
+		$handle = fopen($path, 'r+');
+
+		$this->assertNotFalse($handle, sprintf('Could not open %s.', $path));
+		$this->assertTrue(ftruncate($handle, $size), sprintf('Could not resize %s.', $path));
+
+		fclose($handle);
+		clearstatcache();
+	}
+
+	/**
+	 * Download the latest file of the restricted update stream, with a `dlid` query parameter.
+	 *
+	 * @param   Surfer  $surfer  The browser session making the request.
+	 * @param   string  $dlid    The Download ID to send.
+	 *
+	 * @return  Response
+	 * @since   7.5.2
+	 */
+	private function downloadRestrictedStreamWithDlid(Surfer $surfer, string $dlid): Response
+	{
+		return $surfer->get($this->siteUrl([
+			'view'   => 'update',
+			'task'   => 'download',
+			'format' => 'raw',
+			'id'     => static::$fixtures->updateStreamId('restrictedStream'),
+			'dlid'   => $dlid,
+		]));
+	}
+
+	/**
+	 * Assert that a surfer's cookies, sent without any Download ID, belong to a guest.
+	 *
+	 * @param   Surfer  $surfer  The browser session to check.
+	 *
+	 * @return  void
+	 * @since   7.5.2
+	 */
+	private function assertSessionIsGuest(Surfer $surfer): void
+	{
+		$identity = $this->session->probeIdentity($surfer);
+
+		$this->assertIsArray($identity, 'The identity probe did not answer.');
+		$this->assertTrue(
+			$identity['guest'],
+			sprintf('The session was left logged in as "%s".', $identity['username'])
 		);
 	}
 

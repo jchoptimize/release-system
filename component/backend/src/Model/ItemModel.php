@@ -9,7 +9,9 @@ namespace Akeeba\Component\ARS\Administrator\Model;
 
 defined('_JEXEC') or die;
 
+use Akeeba\Component\ARS\Administrator\Helper\DbQuery;
 use Akeeba\Component\ARS\Administrator\Mixin\LegacyObjectTrait;
+use Akeeba\Component\ARS\Administrator\Mixin\ModelCategoryPermissionTrait;
 use Akeeba\Component\ARS\Administrator\Mixin\ModelCopyTrait;
 use Akeeba\Component\ARS\Administrator\Table\ItemTable;
 use Akeeba\Component\ARS\Administrator\Table\ReleaseTable;
@@ -28,6 +30,7 @@ class ItemModel extends AdminModel
 {
 	use ModelCopyTrait;
 	use LegacyObjectTrait;
+	use ModelCategoryPermissionTrait;
 
 	/**
 	 * Batch copy/move command. If set to false, the batch copy/move command is not supported
@@ -74,6 +77,8 @@ class ItemModel extends AdminModel
 
 		try
 		{
+			$this->assertSourceCategoryAccessForBatch($commands, $pks);
+
 			return parent::batch($commands, $pks, $contexts);
 		}
 		catch (\RuntimeException $e)
@@ -91,6 +96,56 @@ class ItemModel extends AdminModel
 		finally
 		{
 			$dispatcher->removeListener('onBeforeBatch', [$this, 'onBeforeBatch']);
+		}
+	}
+
+	/**
+	 * Authorises the CURRENT category of every batched item before Joomla's batchMove()/batchCopy()
+	 * overwrite `release_id` (and, for copy, zero out the primary key) on the table object passed to
+	 * onBeforeBatch(). By the time that event fires there is no way to recover which release/category an
+	 * item is actually being taken FROM, so this must run first, against the unmutated database rows —
+	 * otherwise a user with rights on the target category alone could move or duplicate an item out of a
+	 * source category they have no access to.
+	 *
+	 * @param   array  $commands  The raw batch commands, as passed to batch().
+	 * @param   array  $pks       The primary keys being batched.
+	 *
+	 * @return  void
+	 * @throws  \RuntimeException  If the user may not edit the source category of any of the $pks.
+	 * @since   7.5.1
+	 */
+	private function assertSourceCategoryAccessForBatch(array $commands, array $pks): void
+	{
+		if (empty($commands[$this->batch_copymove]) || empty($pks))
+		{
+			return;
+		}
+
+		$user = Factory::getApplication()->getIdentity();
+		$db   = $this->getDatabase();
+
+		$query = DbQuery::create($db)
+			->select([
+				$db->quoteName('i.id'),
+				$db->quoteName('r.category_id'),
+			])
+			->from($db->quoteName('#__ars_items', 'i'))
+			->innerJoin(
+				$db->quoteName('#__ars_releases', 'r'),
+				$db->quoteName('r.id') . ' = ' . $db->quoteName('i.release_id')
+			)
+			->whereIn($db->quoteName('i.id'), array_map('intval', $pks));
+
+		$categoriesById = $db->setQuery($query)->loadAssocList('id', 'category_id');
+
+		foreach ($pks as $pk)
+		{
+			$categoryId = (int) ($categoriesById[$pk] ?? 0);
+
+			if ($categoryId && !$user->authorise('core.edit', 'com_ars.category.' . $categoryId))
+			{
+				throw new \RuntimeException(Text::_('JLIB_APPLICATION_ERROR_BATCH_CANNOT_EDIT'));
+			}
 		}
 	}
 
@@ -292,9 +347,7 @@ class ItemModel extends AdminModel
 			return false;
 		}
 
-		// Make sure the user is allowed to delete this release, per Joomla's assets rules for its parent category.
-		$user = Factory::getApplication()->getIdentity();
-
+		// Make sure the user is allowed to delete this item, per Joomla's assets rules for its release's category.
 		/** @var ReleaseTable $release */
 		$release = $this->getMVCFactory()->createTable('Release', 'Administrator');
 
@@ -303,24 +356,17 @@ class ItemModel extends AdminModel
 			return parent::canDelete($record);
 		}
 
-		if (
-			!$user->authorise('core.delete', 'com_ars.category.' . (int) $release->category_id) &&
-			!$user->authorise('core.delete', 'com_ars')
-		)
-		{
-			return false;
-		}
-
-		return true;
+		return $this->canDeleteInCategory((int) $release->category_id);
 	}
 
 	/**
 	 * Is the user allowed to change the item state?
 	 *
-	 * Since a release belongs to a category which belongs to the component we check whether the user has the
-	 * core.edit.state privilege in the category itself.
+	 * Since an item belongs to a release, which belongs to a category, we check whether the user has the
+	 * core.edit.state privilege in that category itself. An explicit Deny on the category wins over an Allow on the
+	 * component.
 	 *
-	 * @param   ReleaseTable|object  $record
+	 * @param   ItemTable|object  $record
 	 *
 	 * @return  bool
 	 * @throws  Exception
@@ -335,18 +381,7 @@ class ItemModel extends AdminModel
 			return parent::canEditState($record);
 		}
 
-		// Make sure the user is allowed to delete this release, per Joomla's assets rules for its parent category.
-		$user = Factory::getApplication()->getIdentity();
-
-		if (
-			!$user->authorise('core.edit.state', 'com_ars.category.' . (int) $release->category_id) &&
-			!$user->authorise('core.edit.state', 'com_ars')
-		)
-		{
-			return false;
-		}
-
-		return true;
+		return $this->canEditStateInCategory((int) $release->category_id);
 	}
 
 	/**

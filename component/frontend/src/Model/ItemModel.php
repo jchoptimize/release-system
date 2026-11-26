@@ -10,6 +10,7 @@ namespace Akeeba\Component\ARS\Site\Model;
 defined('_JEXEC') or die;
 
 use Akeeba\Component\ARS\Administrator\Helper\DbQuery;
+use Akeeba\Component\ARS\Administrator\Helper\PathSecurity;
 use Akeeba\Component\ARS\Administrator\Mixin\RunPluginsTrait;
 use Akeeba\Component\ARS\Administrator\Mixin\TableAssertionTrait;
 use Akeeba\Component\ARS\Administrator\Table\CategoryTable;
@@ -99,11 +100,11 @@ class ItemModel extends BaseDatabaseModel
 				throw new RuntimeException();
 			}
 
-			$filename = $folder . '/' . $item->filename;
+			$filename = PathSecurity::resolveContained($folder, $item->filename);
 
 			try
 			{
-				$fileExists = @is_file($filename);
+				$fileExists = $filename !== null && @is_file($filename);
 			}
 			catch (Exception $e)
 			{
@@ -300,6 +301,12 @@ class ItemModel extends BaseDatabaseModel
 		// Mark the user login so we can log him out later on
 		$this->haveLoggedInAUser = true;
 
+		/**
+		 * By default PHP stops the script when the client disconnects. That would skip the logout, leaving the client's
+		 * session cookie logged in. Keep running; the download code checks connection_aborted() and stops by itself.
+		 */
+		ignore_user_abort(true);
+
 		// Get a fake login response
 		$options            = ['remember' => false];
 		$response           = new AuthenticationResponse();
@@ -359,6 +366,27 @@ class ItemModel extends BaseDatabaseModel
 		$this->haveLoggedInAUser = !$haveLoggedOut;
 
 		return $haveLoggedOut;
+	}
+
+	/**
+	 * If the client has disconnected, log out the user logged in with loginUser() and stop.
+	 *
+	 * Interrupted downloads end here, before the post-processing plugins which only run for completed ones.
+	 *
+	 * @return  void
+	 * @throws  Exception
+	 * @since   7.5.2
+	 */
+	private function closeIfDisconnected(): void
+	{
+		if (!connection_aborted())
+		{
+			return;
+		}
+
+		$this->logoutUser();
+
+		Factory::getApplication()->close();
 	}
 
 	/**
@@ -513,7 +541,7 @@ class ItemModel extends BaseDatabaseModel
 			'Cache-Control'             => 'no-store, max-age=0, must-revalidate, no-transform',
 			'Content-Type'              => $mime_type,
 			'Accept-Ranges'             => 'bytes',
-			'Content-Disposition'       => "attachment; filename=\"$header_file\"",
+			'Content-Disposition'       => 'attachment; filename="' . $this->sanitiseContentDispositionFilename($header_file) . '"',
 			'Content-Transfer-Encoding' => 'binary',
 		];
 
@@ -619,6 +647,8 @@ class ItemModel extends BaseDatabaseModel
 		@ob_flush();
 		flush();
 
+		$this->closeIfDisconnected();
+
 		// Call any plugins to post-process the file download
 		$object = [
 			'rawentry'    => $item,
@@ -694,11 +724,11 @@ class ItemModel extends BaseDatabaseModel
 				throw new RuntimeException();
 			}
 
-			$filename = $folder . '/' . $item->filename;
+			$filename = PathSecurity::resolveContained($folder, $item->filename);
 
 			try
 			{
-				$fileExists = @is_file($filename);
+				$fileExists = $filename !== null && @is_file($filename);
 			}
 			catch (Exception $e)
 			{
@@ -779,7 +809,7 @@ class ItemModel extends BaseDatabaseModel
 			'Cache-Control'             => 'no-store, max-age=0, must-revalidate, no-transform',
 			'Content-Type'              => $mime_type,
 			'Accept-Ranges'             => 'bytes',
-			'Content-Disposition'       => "attachment; filename=\"$header_file\"",
+			'Content-Disposition'       => 'attachment; filename="' . $this->sanitiseContentDispositionFilename($header_file) . '"',
 			'Content-Transfer-Encoding' => 'binary',
 		];
 
@@ -920,10 +950,14 @@ class ItemModel extends BaseDatabaseModel
 
 				@ob_flush();
 				flush();
+
+				$this->closeIfDisconnected();
 			}
 
 			@fclose($handle);
 		}
+
+		$this->closeIfDisconnected();
 
 		// Call any plugins to post-process the file download
 		$object = [
@@ -951,6 +985,26 @@ class ItemModel extends BaseDatabaseModel
 		$this->logoutUser();
 
 		$app->close();
+	}
+
+	/**
+	 * Makes a filename safe to embed in a quoted `Content-Disposition: attachment; filename="..."` value.
+	 *
+	 * `$header_file` derives from `basename()` of an attacker-influenced but trusted-at-write-time DB
+	 * column (`filename`/`url`, set by an account with category-scoped create/edit rights) or from a
+	 * plugin's `onARSBeforeSendFile` response, neither of which strips a literal `"` character. A `"` in
+	 * the value breaks out of the quoted attribute, letting it inject a bogus parameter such as a second
+	 * `filename*=`. `header()` itself already rejects embedded CR/LF, so this only needs to handle the
+	 * quote character and, defensively, other ASCII control characters.
+	 *
+	 * @param   string  $filename  The candidate `Content-Disposition` filename.
+	 *
+	 * @return  string  The same filename with `"` and control characters removed.
+	 * @since   7.5.1
+	 */
+	private function sanitiseContentDispositionFilename(string $filename): string
+	{
+		return preg_replace('/["\x00-\x1F\x7F]/', '', $filename);
 	}
 
 	/**

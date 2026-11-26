@@ -1051,6 +1051,64 @@ namespace Joomla\CMS\Table {
 	}
 }
 
+namespace Joomla\CMS\Helper {
+	/**
+	 * Real Joomla's tag lookup/assignment helper. `CategoryTable`/`ReleaseTable` reference it only via
+	 * `TaggableTableTrait`'s property type-hint, and the one place a test needs to construct it
+	 * (`common/tags.php`) is a view template outside the unit suite's remit, so this carries no
+	 * behaviour at all.
+	 */
+	if (!class_exists(TagsHelper::class, false))
+	{
+		class TagsHelper
+		{
+			public function getItemTags($type, $id, $getTagData = true)
+			{
+				return [];
+			}
+		}
+	}
+}
+
+namespace Joomla\CMS\Tag {
+	use Joomla\CMS\Helper\TagsHelper;
+
+	/**
+	 * `CategoryTable` and `ReleaseTable` implement this so Joomla core's tag-assignment machinery can
+	 * recognise them; ARS's own logic never calls any of it, so the trait is copied verbatim (it is
+	 * this small in real Joomla too) and the interface is a bare marker.
+	 */
+	if (!interface_exists(TaggableTableInterface::class, false))
+	{
+		interface TaggableTableInterface extends \Joomla\CMS\Table\TableInterface
+		{
+		}
+	}
+
+	if (!trait_exists(TaggableTableTrait::class, false))
+	{
+		trait TaggableTableTrait
+		{
+			public $tagsHelper;
+
+			public function getTagsHelper(): ?TagsHelper
+			{
+				return $this->tagsHelper;
+			}
+
+			public function setTagsHelper(TagsHelper $tagsHelper): void
+			{
+				$this->tagsHelper = $tagsHelper;
+			}
+
+			public function clearTagsHelper(): void
+			{
+				$this->tagsHelper = null;
+			}
+		}
+	}
+}
+
 namespace Joomla\CMS\MVC\Factory {
 	if (!interface_exists(MVCFactoryInterface::class, false))
 	{
@@ -1178,6 +1236,19 @@ namespace Joomla\CMS\MVC\Model {
 			{
 				return [];
 			}
+
+			/**
+			 * Stand-in for Joomla\CMS\MVC\Model\ListModel::getTotal(): hand the list query to the
+			 * (stubbed) database and load its single result. That is all a test of a model's getTotal()
+			 * override needs — it can see whether the real count query fired by counting setQuery()
+			 * calls and scripting loadResult().
+			 */
+			public function getTotal()
+			{
+				$this->getDatabase()->setQuery($this->getListQuery());
+
+				return (int) $this->getDatabase()->loadResult();
+			}
 		}
 	}
 
@@ -1185,9 +1256,28 @@ namespace Joomla\CMS\MVC\Model {
 	{
 		class AdminModel extends BaseDatabaseModel
 		{
+			/** @var string Joomla derives it from the model's namespace; every ARS model is com_ars. */
+			protected $option = 'com_ars';
+
 			public function getTable($name = '', $prefix = '', $options = [])
 			{
 				return null;
+			}
+
+			/**
+			 * Same as Joomla's: core.delete on the component, whatever the record.
+			 */
+			protected function canDelete($record)
+			{
+				return \Joomla\CMS\Factory::getApplication()->getIdentity()->authorise('core.delete', $this->option);
+			}
+
+			/**
+			 * Same as Joomla's: core.edit.state on the component, whatever the record.
+			 */
+			protected function canEditState($record)
+			{
+				return \Joomla\CMS\Factory::getApplication()->getIdentity()->authorise('core.edit.state', $this->option);
 			}
 		}
 	}
@@ -1225,6 +1315,19 @@ namespace Joomla\CMS\MVC\View {
 	if (!class_exists(JsonView::class, false))
 	{
 		class JsonView extends HtmlView
+		{
+		}
+	}
+}
+
+namespace Joomla\CMS\Access\Exception {
+	/**
+	 * The real class is a bare `\RuntimeException` subclass with no behaviour of its own, so this stub
+	 * is a straight copy rather than a simplification.
+	 */
+	if (!class_exists(NotAllowed::class, false))
+	{
+		class NotAllowed extends \RuntimeException
 		{
 		}
 	}

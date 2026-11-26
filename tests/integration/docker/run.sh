@@ -11,7 +11,7 @@
 # What it does, in order:
 #   1. Scrub any existing containers, volumes and the previous web root.
 #   2. Acquire the requested Joomla version (from ../inbox/ or by downloading).
-#   3. Build and bring up the Dockerized stack.
+#   3. Bring up the Dockerized stack on the shared akeeba-e2e/* images.
 #   4. Install Joomla using its installation/joomla.php CLI helper.
 #   5. Point Joomla's mailer at Mailpit and normalise the site configuration.
 #   6. Build ARS with `phing git` and install pkg_ars.
@@ -30,6 +30,8 @@
 #       --keep-containers  Leave the stack running after the tests finish
 #                          (default: the stack is brought down). Provisioning is
 #                          the slow part, so this is how you iterate on a test.
+#       --host=HOST        Run everything on HOST over SSH, or "local" (default: see README.md "Remote host")
+#       --slot=N           With --down or a repeat run on a remote host: which kept slot
 #   -h, --help             Show this help
 #
 set -euo pipefail
@@ -46,6 +48,8 @@ REPO_ROOT="$(cd "${INTEGRATION_DIR}/../.." && pwd)"
 RELEASE_DIR="${REPO_ROOT}/release"
 INBOX_DIR="${INTEGRATION_DIR}/inbox"
 WWW_DIR="${SCRIPT_DIR}/www"
+# Builds the PHP and Apache images every Akeeba E2E stack shares; see bring_up_stack().
+E2E_IMAGES="${REPO_ROOT}/../buildfiles/docker/e2e/images.sh"
 
 cd "${SCRIPT_DIR}"
 
@@ -57,6 +61,25 @@ log()  { printf "${C_B}==>${C_0} %s\n" "$*"; }
 ok()   { printf "${C_G}  ok${C_0} %s\n" "$*"; }
 warn() { printf "${C_Y}  !!${C_0} %s\n" "$*"; }
 die()  { printf "${C_R}ERROR:${C_0} %s\n" "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Local or remote host. In remote mode everything below runs on that host instead, and e2e_remote exits with its status;
+# see "Remote E2E hosts" in ../buildfiles/README.md. This comes before anything which needs Docker or sets a trap.
+# ---------------------------------------------------------------------------
+E2E_REMOTE_SH="${REPO_ROOT}/../buildfiles/docker/e2e/remote.sh"
+# A nested linked worktree has no ../buildfiles of its own: use the one next to the main repository.
+[ -f "${E2E_REMOTE_SH}" ] || E2E_REMOTE_SH="$(dirname "$(git -C "${REPO_ROOT}" rev-parse --path-format=absolute --git-common-dir)")/../buildfiles/docker/e2e/remote.sh"
+[ -f "${E2E_REMOTE_SH}" ] || die "buildfiles not found. Check out akeeba/buildfiles next to this repository."
+. "${E2E_REMOTE_SH}"
+
+E2E_HARNESS_DIR="${SCRIPT_DIR}"
+E2E_CONFIG_FILE="${SCRIPT_DIR}/.env"
+E2E_PORTS=(HTTP_PORT DB_PORT MAILPIT_HTTP_PORT)
+# Only a failed (or kept) run leaves the web root, and with it the PHP error log.
+E2E_RESULTS=(tests/integration/docker/www/php-errors.log)
+E2E_VERSION_FLAGS=("--joomla|-j=" "--php|-p=" "--matrix")
+
+e2e_remote "${BASH_SOURCE[0]}" "$@"
 
 # ---------------------------------------------------------------------------
 # docker compose wrapper (supports both `docker compose` and `docker-compose`)
@@ -97,7 +120,9 @@ while [ $# -gt 0 ]; do
 		--down)          ONLY_DOWN=1; shift;;
 		--no-tests)      RUN_TESTS=0; shift;;
 		--keep-containers) KEEP_CONTAINERS=1; shift;;
-		-h|--help)       sed -n "2,32p" "${SCRIPT_PATH}" | sed 's/^# \{0,1\}//'; exit 0;;
+		--host|--slot)   shift 2;;   # read by e2e_remote above
+		--host=*|--slot=*) shift;;
+		-h|--help)       sed -n '2,/^#   -h, --help/p' "${SCRIPT_PATH}" | sed 's/^# \{0,1\}//'; exit 0;;
 		--)              shift; while [ $# -gt 0 ]; do PHPUNIT_ARGS+=("$1"); shift; done;;
 		*)               die "Unknown option: $1 (use --help)";;
 	esac
@@ -113,20 +138,29 @@ done
 if [ ! -f .env ]; then
 	cp env.dist .env
 	log "Created .env from env.dist"
-elif ! grep -qE '^JOOMLA_VERSION=' .env; then
+elif ! grep -qE '^DB_PREFIX=' .env; then
 	printf '\n# ---- appended by run.sh from env.dist ----\n' >> .env
 	cat env.dist >> .env
 	warn ".env predates this harness; appended the env.dist defaults to it"
 fi
 
 set -a; . ./.env; set +a
-export PUID; PUID="$(id -u)"
-export PGID; PGID="$(id -g)"
+
+# The Joomla/PHP versions under test are committed, not configured: the shared matrix in buildfiles
+# (and this directory's matrix.env, if any) is sourced AFTER .env so that a stale .env on any machine
+# cannot shadow it. --joomla / --php below still override it for a single run.
+E2E_MATRIX="${REPO_ROOT}/../buildfiles/docker/e2e/matrix"
+[ -f "${E2E_MATRIX}" ] || die "${E2E_MATRIX} not found. Check out akeeba/buildfiles next to this repository."
+set -a
+. "${E2E_MATRIX}"
+if [ -f ./matrix.env ]; then . ./matrix.env; fi
+set +a
+# On a remote E2E host: this run's own ports, whatever .env says.
+e2e_apply_overrides
 [ -n "${JOOMLA_OVERRIDE}" ] && export JOOMLA_VERSION="${JOOMLA_OVERRIDE}"
 [ -n "${PHP_OVERRIDE}" ] && export PHP_VERSION="${PHP_OVERRIDE}"
 
 : "${JOOMLA_VERSION:?JOOMLA_VERSION is not set}"
-: "${JOOMLA_MATRIX:=5.4:8.1,8.5 6.0:8.3,8.5 6.1:8.3,8.5}"
 : "${DB_PREFIX:=e2e_}"
 : "${DB_NAME:=arse2e}"
 : "${DB_ROOT_PASSWORD:=root}"
@@ -137,6 +171,7 @@ export PGID; PGID="$(id -g)"
 : "${MAIL_FROM:=releases@example.test}"
 : "${MAIL_FROM_NAME:=ARS Releases}"
 : "${ARS_REPOSITORY:=arsrepo}"
+: "${APACHE_VERSION:=2.4}"
 
 # In-container CLI helpers ---------------------------------------------------
 php_cli()   { DC exec -T php php "$@"; }
@@ -147,6 +182,9 @@ mysql_cli() { DC exec -T db mysql -uroot -p"${DB_ROOT_PASSWORD}" "$@"; }
 # Done before anything else touches Docker.
 # ---------------------------------------------------------------------------
 if [ "${RUN_MATRIX}" -eq 1 ]; then
+	# Where to run has been decided: each child below runs here too. Without this, a child of --host=local would resolve
+	# the host again, without that flag.
+	export E2E_DOCKER_HOST=local
 	MATRIX_STATUS=0
 	FAILED_VERSIONS=""
 	FIRST=1
@@ -163,7 +201,9 @@ if [ "${RUN_MATRIX}" -eq 1 ]; then
 			log "──────── matrix: Joomla ${jver} on PHP ${pver} ────────"
 			# Build ARS once, on the first iteration only; the package does not change
 			# between Joomla or PHP versions and `phing git` is not cheap.
-			EXTRA=()
+			# We already are where the suite runs: with a remote host, e2e_remote sent the whole matrix there and never
+			# returned here. Without this each child would choose a host again, ignoring this run's --host.
+			EXTRA=("--host=local")
 			if [ "${FIRST}" -eq 0 ] || [ "${SKIP_BUILD}" -eq 1 ]; then
 				EXTRA+=("--skip-build")
 			fi
@@ -191,22 +231,28 @@ fi
 # ---------------------------------------------------------------------------
 # Teardown
 # ---------------------------------------------------------------------------
-scrub() {
-	log "Scrubbing existing containers, volumes and web root"
-	DC down --volumes --remove-orphans >/dev/null 2>&1 || true
-	# The web root may contain files owned by the container user; remove via a
-	# throwaway container to avoid host permission surprises.
+# The web root may contain files owned by the container user; remove via a
+# throwaway container to avoid host permission surprises.
+remove_www() {
 	if [ -d "${WWW_DIR}" ]; then
 		rm -rf "${WWW_DIR}" 2>/dev/null || \
 			docker run --rm -v "${SCRIPT_DIR}:/work" alpine:3 rm -rf /work/www || true
 	fi
+}
+
+scrub() {
+	log "Scrubbing existing containers, volumes and web root"
+	DC down --volumes --remove-orphans >/dev/null 2>&1 || true
+	remove_www
 	mkdir -p "${WWW_DIR}"
 	ok "Clean slate"
 }
 
+STACK_DOWN=0
 teardown() {
 	log "Bringing the Docker stack down"
 	DC down --volumes --remove-orphans >/dev/null 2>&1 || true
+	STACK_DOWN=1
 	ok "Stack down"
 }
 
@@ -215,6 +261,46 @@ if [ "${ONLY_DOWN}" -eq 1 ]; then
 	ok "Everything torn down."
 	exit 0
 fi
+
+# However the script ends from here on — the suite finishing, a failed command under `set -e`, die(),
+# Ctrl-C or a kill — it never leaves containers or volumes behind. Only --keep-containers and
+# --no-tests keep the stack up, on purpose.
+#
+# After a successful run the web root goes too: nothing needs it any more. After a failure it stays
+# for inspection (PHP error log, generated files, …), and the next run's scrub() clears it.
+FINISHED=0
+finish() {
+	FINISHED=1
+	exit "$1"
+}
+
+on_exit() {
+	local status=$?
+
+	trap - EXIT INT TERM
+
+	# Bash 3.2, which is what macOS runs this with, hands an EXIT trap $? = 0 after a fatal shell
+	# error such as a failed ${VAR:?} check, and then exits with the trap's own status: the failure
+	# would be reported as success. A run which did not end through finish() has failed.
+	[ "${status}" -ne 0 ] || [ "${FINISHED}" -eq 1 ] || status=1
+
+	if [ "${KEEP_CONTAINERS}" -eq 1 ] || [ "${RUN_TESTS}" -eq 0 ]; then
+		exit "${status}"
+	fi
+
+	[ "${STACK_DOWN}" -eq 1 ] || teardown
+
+	if [ "${status}" -eq 0 ]; then
+		remove_www
+	else
+		warn "Left the web root in place for inspection: ${WWW_DIR}"
+	fi
+
+	exit "${status}"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # Version helpers
@@ -317,76 +403,19 @@ assert_supported_version() {
 }
 
 # ---------------------------------------------------------------------------
-# Joomla acquisition: prefer inbox/, otherwise resolve + download.
+# Joomla acquisition, with buildfiles' docker/e2e/joomla/acquire.sh: the wanted release is looked up first; inbox/
+# only saves downloading it again.
 # ---------------------------------------------------------------------------
-
-# The list of published Joomla versions and their download URLs, served
-# (gzip-compressed) by our own Panopticon checksums service.
-#   Docs: https://getpanopticon.com/checksums/index.html
-SOURCES_URL="https://getpanopticon.com/checksums/sources.json.gz"
-
-resolve_joomla() {
-	local want="$1"
-	command -v jq     >/dev/null 2>&1 || die "jq is required to resolve the Joomla version."
-	command -v gunzip >/dev/null 2>&1 || die "gunzip is required to resolve the Joomla version."
-
-	local gz; gz="$(mktemp)"
-	curl -fsSL "${SOURCES_URL}" -o "${gz}" || { rm -f "${gz}"; die "Could not download ${SOURCES_URL}"; }
-
-	local result
-	result="$(gunzip -c "${gz}" | jq -r --arg want "${want}" '
-		[ .[]
-		  | select(.cms == "joomla")
-		  | select(.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
-		  | select(.version == $want or (.version | startswith($want + "."))) ]
-		| sort_by(.version | split(".") | map(tonumber))
-		| if length == 0 then empty else (last | "\(.version)\t\(.url)") end
-	')"
-	rm -f "${gz}"
-	printf '%s' "${result}"
-}
-
-find_inbox_package() {
-	local prefix="$1" best="" bestver="" f ver
-	shopt -s nullglob
-	for f in "${INBOX_DIR}"/Joomla_"${prefix}"*Full_Package.zip; do
-		[ -f "${f}" ] || continue
-		ver="$(basename "${f}" | sed -E 's/^Joomla_([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
-		# Guard against "5.4" matching "5.4.3" but also "5.40.0": require the
-		# requested string to be the whole version or a dot-delimited prefix.
-		case "${ver}" in
-			"${prefix}"|"${prefix}".*) ;;
-			*) continue;;
-		esac
-		if [ -z "${bestver}" ] || [ "$(printf '%s\n%s\n' "${bestver}" "${ver}" | sort -V | tail -1)" = "${ver}" ]; then
-			best="${f}"; bestver="${ver}"
-		fi
-	done
-	shopt -u nullglob
-	[ -n "${best}" ] && { echo "${best}"; return 0; }
-	return 1
-}
 
 JOOMLA_ZIP=""
 JOOMLA_RESOLVED=""
 acquire_joomla() {
 	log "Acquiring Joomla ${JOOMLA_VERSION}"
-	if JOOMLA_ZIP="$(find_inbox_package "${JOOMLA_VERSION}")"; then
-		JOOMLA_RESOLVED="$(basename "${JOOMLA_ZIP}" | sed -E 's/^Joomla_([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
-		ok "Using inbox package $(basename "${JOOMLA_ZIP}")"
-		return 0
-	fi
-	local resolved; resolved="$(resolve_joomla "${JOOMLA_VERSION}")"
-	[ -n "${resolved}" ] || die "Could not resolve a stable Joomla version for '${JOOMLA_VERSION}'."
-	local url
-	JOOMLA_RESOLVED="${resolved%%$'\t'*}"
-	url="${resolved#*$'\t'}"
-	local fname="Joomla_${JOOMLA_RESOLVED}-Stable-Full_Package.zip"
-	JOOMLA_ZIP="${INBOX_DIR}/${fname}"
-	log "Downloading Joomla ${JOOMLA_RESOLVED}"
-	curl -fL --progress-bar -o "${JOOMLA_ZIP}" "${url}" \
-		|| { rm -f "${JOOMLA_ZIP}"; die "Download failed: ${url}"; }
-	ok "Downloaded ${fname} to inbox/"
+	local library="${REPO_ROOT}/../buildfiles/docker/e2e/joomla/acquire.sh"
+	[ -f "${library}" ] || die "${library} not found. Update the akeeba/buildfiles checkout next to this repository."
+	# shellcheck source=/dev/null
+	. "${library}"
+	joomla_acquire "${JOOMLA_VERSION}" "${INBOX_DIR}"
 }
 
 extract_joomla() {
@@ -399,9 +428,18 @@ extract_joomla() {
 # ---------------------------------------------------------------------------
 # Provisioning steps
 # ---------------------------------------------------------------------------
+# The images come from buildfiles, shared with every other Akeeba E2E stack. `ensure` builds one only
+# when it is missing or its Dockerfile has changed, so this is instant on every run but the first.
+ensure_images() {
+	[ -x "${E2E_IMAGES}" ] || die "${E2E_IMAGES} not found. Check out akeeba/buildfiles next to this repository."
+
+	"${E2E_IMAGES}" ensure php "${PHP_VERSION}"
+	"${E2E_IMAGES}" ensure web "${APACHE_VERSION}"
+}
+
 bring_up_stack() {
-	log "Building and starting the stack (PHP ${PHP_VERSION}, Apache ${APACHE_VERSION}, MySQL ${MYSQL_VERSION}, Mailpit ${MAILPIT_VERSION})"
-	DC build >/dev/null
+	log "Starting the stack (PHP ${PHP_VERSION}, Apache ${APACHE_VERSION}, MySQL ${MYSQL_VERSION}, Mailpit ${MAILPIT_VERSION})"
+	ensure_images
 	DC up -d
 
 	log "Waiting for MySQL"
@@ -695,4 +733,4 @@ else
 	ok "Done. Re-run with --keep-containers to leave the site up for troubleshooting."
 fi
 
-exit "${TEST_STATUS}"
+finish "${TEST_STATUS}"

@@ -11,6 +11,7 @@ defined('_JEXEC') or die;
 
 use Akeeba\Component\ARS\Administrator\Helper\DbQuery;
 use Akeeba\Component\ARS\Administrator\Mixin\LegacyObjectTrait;
+use Akeeba\Component\ARS\Administrator\Mixin\ModelCategoryPermissionTrait;
 use Akeeba\Component\ARS\Administrator\Mixin\ModelCopyTrait;
 use Akeeba\Component\ARS\Administrator\Table\CategoryTable;
 use Exception;
@@ -28,6 +29,7 @@ class CategoryModel extends AdminModel
 {
 	use ModelCopyTrait;
 	use LegacyObjectTrait;
+	use ModelCategoryPermissionTrait;
 
 	/**
 	 * Batch copy/move command. If set to false, the batch copy/move command is not supported
@@ -207,12 +209,7 @@ class CategoryModel extends AdminModel
 		}
 
 		// Make sure the user is allowed to delete this category, per Joomla's assets rules.
-		$user = Factory::getApplication()->getIdentity();
-
-		if (
-			!$user->authorise('core.delete', 'com_ars.category.' . (int) $record->id) &&
-			!$user->authorise('core.delete', 'com_ars')
-		)
+		if (!$this->canDeleteInCategory((int) $record->id))
 		{
 			return false;
 		}
@@ -242,5 +239,24 @@ class CategoryModel extends AdminModel
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Is the user allowed to change this category's publish state?
+	 *
+	 * Without this override, bulk publish/unpublish/archive/trash falls back to stock
+	 * `AdminModel::canEditState()`, which only checks `core.edit.state` at the component root
+	 * (`com_ars`). It checks the category's own asset instead, which inherits from the component, so
+	 * an explicit Deny on the category always wins over an Allow on the component.
+	 *
+	 * @param   CategoryTable|object  $record
+	 *
+	 * @return  bool
+	 * @throws  Exception
+	 * @since   7.5.1
+	 */
+	protected function canEditState($record)
+	{
+		return $this->canEditStateInCategory((int) ($record->id ?? 0));
 	}
 }
