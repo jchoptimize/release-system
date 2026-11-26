@@ -17,8 +17,7 @@ that would be serving them.
   site over its published ports.
 * **Phing** on your `PATH`, to build the package (`phing git`). Skip with `--skip-build` if
   `release/` already holds one.
-* `unzip`, plus `getcms` from the sibling `../buildfiles` checkout (run `composer install` there),
-  used to resolve, download and extract Joomla.
+* `unzip`, `curl`, `gunzip` and `jq`, used to resolve, fetch and extract Joomla.
 
 ## Quick start
 
@@ -28,18 +27,7 @@ tests/integration/docker/run.sh
 
 That one command scrubs, brings the stack up, installs Joomla, points its mailer at Mailpit, builds
 and installs ARS, creates the release repository directory, provisions the fixtures, runs the suite,
-and tears the stack down — containers, network and the database volume — however it ends: the suite
-finishing, a failed step, or Ctrl-C. Only `--keep-containers` and `--no-tests` leave it up. After a
-passing run `docker/www/` is deleted too; after a failure it is left for inspection, and the next run
-clears it.
-
-The `php` and `web` images are not built here. They are the `akeeba-e2e/*` images every Akeeba E2E
-stack shares, defined in the sibling `buildfiles` repository under `docker/e2e/` (see its
-`README.md`); `run.sh` calls `../buildfiles/docker/e2e/images.sh ensure` for each before bringing the
-stack up, so `../buildfiles` must be checked out next to this repository. ARS's own `php.ini`
-(`docker/config/php.ini`) is bind-mounted into the php container, and Apache uses the shared image's
-default vhost. A PHP extension the suite needs goes into that shared image, never into a
-project-local Dockerfile.
+and tears the stack down.
 
 To iterate, keep the stack up and re-run PHPUnit directly — provisioning is the slow part, the tests
 themselves take seconds:
@@ -66,50 +54,27 @@ build keeps your working copy clean.
 tests/integration/docker/run.sh --matrix
 ```
 
-The Joomla/PHP environments are **committed, not configured**. `JOOMLA_MATRIX` lives in
-`docker/e2e/matrix` of the sibling `buildfiles` repository, shared by every Joomla project, and is
-currently:
+Runs the suite once per version in `JOOMLA_MATRIX` — by default 5.4, 6.0, 6.1 and 6.2. **This is not
+optional thoroughness.** ARS carries deliberate Joomla-version branches — `createQuery()` from 5.1,
+UCM handling from 5.4 — and the repository `AGENTS.md` is explicit that they must not be simplified
+away. A green single-version run says nothing about the branch it did not take.
 
-| Joomla | PHP | |
-|---|---|---|
-| 5.4 | 8.1 | The oldest Joomla and PHP this project supports |
-| 6 | 8.5 | The latest stable Joomla 6 (`6` resolves to it) on the newest PHP |
-
-They are deliberately not in `env.dist` or `.env`: `.env` is git-ignored and copied once, so anything in
-it goes stale and differs between machines. `run.sh` sources the committed files after `.env`, so a
-stale `.env` cannot shadow them. For a one-off, use `run.sh --joomla=6.0 --php=8.3`; to change what
-everybody tests, edit the committed file and let `audit-e2e-matrix` check the result.
-
-**This is not optional thoroughness.** ARS carries deliberate Joomla-version branches — `createQuery()`
-from 5.1, UCM handling from 5.4 — and the repository `AGENTS.md` is explicit that they must not be
-simplified away. A green single-version run says nothing about the branch it did not take.
-
-`run.sh` reads the Joomla and PHP floors out of `component/script.ars.php` (currently Joomla 5.4.0 and
-PHP 8.1.0) and refuses anything lower, so the two cannot drift apart. Joomla 4.4 is no longer supported.
-
-## Remote host
-
-The whole suite can run on another machine over SSH instead: `tests/integration/docker/run.sh --host=HOST`,
-`E2E_DOCKER_HOST` (environment or `docker/.env`), or `e2e.docker.host` in your `build.properties`. `--host=local` forces
-this machine. Every run on the host gets its own slot (staging tree, Compose project and ports), so any number can run at
-once, also from Git worktrees. After a failed run the PHP error log comes back into
-`tests/integration/remote-results/`. The ports named above apply to local runs only; a kept remote stack prints its
-ports and the `ssh -L` command to reach it. `phpunit` on this machine cannot use a remote stack: `config.php` is written
-on the host, so re-run the tests with `run.sh` (or keep the stack local while iterating). Details and host requirements:
-"Remote E2E hosts" in the sibling `buildfiles` repository's README.
+ARS's installer script declares a Joomla 4.3.0 floor, and `run.sh` reads that floor out of
+`component/script.ars.php` and refuses anything lower, so the two cannot drift apart. The default
+matrix starts at 5.4 because that is what is realistically supported; `-j 4.4` still works if you
+want it, but Joomla 4.4 does not support PHP 8.4, so set `PHP_VERSION=8.3` for such a run.
 
 ## `run.sh` options
 
 | Option | Effect |
 |---|---|
 | `-j`, `--joomla=V` | Override `JOOMLA_VERSION` for this run (`6`, `6.1`, `6.1.2`) |
-| `--matrix` | Run once per Joomla/PHP pair in the committed `JOOMLA_MATRIX` |
+| `--matrix` | Run once per version in `JOOMLA_MATRIX` |
 | `-f`, `--filter=NAME` | Passed through to PHPUnit |
 | `--skip-build` | Don't run `phing git`; install the newest package in `release/` |
 | `--no-tests` | Provision the site but don't run the suite (leaves it up) |
 | `--keep-containers` | Leave the stack running afterwards |
 | `--down` | Tear everything down and exit |
-| `--host=HOST`, `--slot=N` | Run on a remote host; see "Remote host" |
 
 ## Configuration
 
@@ -120,8 +85,8 @@ first run; edit that for local overrides.
 git-ignored, and `config.dist.php` carries the same defaults, so a fresh clone can run PHPUnit
 without configuring anything.
 
-A partial Joomla version means the latest stable release matching it, looked up before the run; `inbox/` only
-caches downloads. To provision offline, ask for an exact version (`--joomla=X.Y.Z`) whose package is in `inbox/`.
+Drop a Joomla full package into `inbox/` to pin an exact build and provision offline; `run.sh`
+prefers a matching package there over downloading one.
 
 ## How it fits together
 
@@ -129,7 +94,6 @@ caches downloads. To provision offline, ask for an exact version (`--joomla=X.Y.
 |---|---|
 | `docker/run.sh` | The one-shot orchestrator described above |
 | `docker/docker-compose.yml` | `db`, `php`, `web` (Apache), `mailpit` |
-| `docker/config/php.ini` | ARS's PHP settings, bind-mounted into the shared `akeeba-e2e/php` image |
 | `assets/e2e-provision.php` | Runs **inside** the container: builds the ACL matrix, categories, releases, items, update streams, Download IDs and the release files, then writes a JSON manifest |
 | `assets/e2e-probe.php` | Runs inside the site: reports who a session belongs to and what it may do |
 | `src/SiteProvisioner.php` | Host-side façade over the provisioner; hands fixtures to tests by name |

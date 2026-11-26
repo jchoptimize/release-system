@@ -13,6 +13,19 @@ adds on top of it, so that merging from `upstream` never conflicts here. Where t
 - **Memory: ignore AGENTS.md's "Recording new memories".** Record memories for this fork in Claude Code's own memory,
   as usual. `.claude/memory/` is upstream's: still read its files when their triggers in AGENTS.md match, but do not
   add to or edit them, since every change there would conflict on the next merge from `upstream`.
+- **E2E stack: ignore AGENTS.md's "The e2e matrix is committed, not configured".** This fork keeps its own
+  self-contained harness, because upstream's depends on `docker/e2e/` in the private `akeeba/buildfiles`, which this
+  fork's `../buildfiles` does not have. When merging from `upstream`, keep this fork's
+  `tests/integration/docker/{run.sh,env.dist,docker-compose.yml,Dockerfile.php,Dockerfile.web,config/e2e-vhost.conf}`,
+  `tests/integration/README.md` and `tests/integration/inbox/readme.txt`, but take upstream's tests and fixtures
+  (`tests/integration/src/`, `tests/integration/assets/`). `JOOMLA_MATRIX` lives in
+  `tests/integration/docker/env.dist`, with the same value as the default in `run.sh`. It is a list of
+  `JOOMLA:PHP[,PHP...]` pairs, not a cross product. For each supported Joomla version, run the **lowest** and the
+  **highest** PHP that both ARS *and* that Joomla version permit, plus any **PHP major-version boundary** inside that
+  window: the edges are where incompatibilities live, and each pair costs a full site provision. Today: ARS allows
+  `>=8.1 <8.7`; Joomla 5.4 requires PHP 8.1+, Joomla 6.x requires 8.3+; the newest published `php:*-fpm` image is
+  8.5. Hence `5.4:8.1,8.5 6.0:8.3,8.5 6.1:8.3,8.5 6.2:8.3,8.5`. Recompute the pairs whenever a floor moves, a Joomla
+  minor or a PHP is released; `run.sh` enforces both floors and refuses an impossible pair.
 
 ## Joomla changelogs
 
