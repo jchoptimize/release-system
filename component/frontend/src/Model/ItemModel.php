@@ -326,10 +326,12 @@ class ItemModel extends BaseDatabaseModel
 		$app->getSession()->set('user', $user);
 		$app->loadIdentity($user);
 
-		// Update the user's last visit time in the database
-		$user->setLastVisit(time());
-		$user->save();
-
+		/**
+		 * Don't touch the user record. This is not a visit by the user: it is usually an update client, and refused
+		 * attempts get here too. Saving the user ran every user plugin's onUserBeforeSave/AfterSave on each download
+		 * (Data Compliance logged each one as a profile change), and updating the last visit time made accounts
+		 * whose sites retry downloads for years look active.
+		 */
 		return true;
 	}
 
@@ -345,27 +347,21 @@ class ItemModel extends BaseDatabaseModel
 			return false;
 		}
 
-		$app        = Factory::getApplication();
-		$user       = $app->getIdentity();
-		$options    = ['remember' => false];
-		$parameters = [
-			'username' => $user->username,
-			'id'       => $user->id,
-		];
+		/**
+		 * Put the guest back in the session and the application instead of running onUserLogout. The user never
+		 * logged in, so there is nothing for the logout plugins to undo, and running them did harm: the Action Log
+		 * recorded a logout on every download, and the Joomla user plugin's "Force logout" destroyed every session
+		 * the user had, signing them out of the site in their browser whenever one of their sites downloaded.
+		 */
+		$app   = Factory::getApplication();
+		$guest = Factory::getContainer()->get(UserFactoryInterface::class)->loadUserById(0);
 
-		// Set clientid in the options array if it hasn't been set already and shared sessions are not enabled.
-		if (!$app->get('shared_session', '0'))
-		{
-			$options['clientid'] = $app->getClientId();
-		}
+		$app->getSession()->set('user', $guest);
+		$app->loadIdentity($guest);
 
-		$ret = $this->triggerPluginEvent('onUserLogout', [$parameters, $options], null, $app);
+		$this->haveLoggedInAUser = false;
 
-		$haveLoggedOut = !in_array(false, $ret, true);
-
-		$this->haveLoggedInAUser = !$haveLoggedOut;
-
-		return $haveLoggedOut;
+		return true;
 	}
 
 	/**

@@ -9,6 +9,7 @@ Akeeba Release System 7.5.3
 # [LOW] JSON API refused deleting your own Download ID label, or with category-only delete permission [gh-256]
 # [LOW] Back-end ignored a category's delete Deny when the component allowed deleting [gh-256]
 # [LOW] Publishing and unpublishing ignored a category's Deny when the component allowed it [gh-256]
+# [LOW] A download with a Download ID saved the user, updated their last visit and logged them out of the site everywhere
 
 Akeeba Release System 7.5.2
 ================================================================================
