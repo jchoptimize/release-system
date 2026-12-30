@@ -260,6 +260,121 @@ class DownloadIdTest extends AbstractE2ETestCase
 	}
 
 	/**
+	 * An add-on Download ID issued before its owner was moved here from another site still works when a plugin
+	 * knows which user the user ID in front of it stands for (`onARSResolveDownloadID`).
+	 *
+	 * @return  void
+	 * @since   7.5.3
+	 */
+	public function testAddonDownloadIdWithAUserIdAPluginResolvesAuthorisesTheRestrictedFile(): void
+	{
+		$this->withResolverPlugin(
+			['900001' => static::$fixtures->userId('subscriber')],
+			function () {
+				$response = $this->downloadRestrictedFileWithDlid('900001:' . static::$fixtures->dlid('subscriberSecondary'));
+
+				$this->assertStatus(200, $response, 'An add-on Download ID with a user ID a plugin resolves was refused.');
+				$this->assertBodyContains(static::$fixtures->file('restrictedFile')['sentinel'], $response);
+
+				// The Download ID as it is shown now works too
+				$current = static::$fixtures->userId('subscriber') . ':' . static::$fixtures->dlid('subscriberSecondary');
+				$this->assertStatus(200, $this->downloadRestrictedFileWithDlid($current));
+			}
+		);
+	}
+
+	/**
+	 * A plugin only corrects the user ID. It never makes a Download ID work which is not a published add-on of the very
+	 * user it names.
+	 *
+	 * @return  void
+	 * @since   7.5.3
+	 */
+	public function testAPluginResolvingTheUserIdDoesNotAuthoriseAnythingElse(): void
+	{
+		$subscriber = static::$fixtures->userId('subscriber');
+		$secondary  = static::$fixtures->dlid('subscriberSecondary');
+
+		$this->withResolverPlugin(
+			[
+				'900001' => $subscriber,
+				'900002' => static::$fixtures->userId('other'),
+				'900003' => 0,
+				'900004' => 999999,
+				(string) $subscriber => static::$fixtures->userId('other'),
+			],
+			function () use ($subscriber, $secondary) {
+				$refused = [
+					'a user ID no plugin knows'          => '900009:' . $secondary,
+					"another user's ID"                  => '900002:' . $secondary,
+					'a plugin answering with no user'    => '900003:' . $secondary,
+					'a plugin answering a missing user'  => '900004:' . $secondary,
+					'a revoked Download ID'              => '900001:' . static::$fixtures->dlid('subscriberRevoked'),
+					"another user's Download ID"         => '900001:' . static::$fixtures->dlid('other'),
+					"the user's primary Download ID"     => '900001:' . static::$fixtures->dlid('subscriber'),
+					'an unknown Download ID'             => '900001:' . str_repeat('a', 32),
+				];
+
+				foreach ($refused as $case => $dlid)
+				{
+					$response = $this->downloadRestrictedFileWithDlid($dlid);
+
+					$this->assertRefused($this->guest(), $response, sprintf('The download was authorised for %s.', $case));
+					$this->assertBodyNotContains(static::$fixtures->file('restrictedFile')['sentinel'], $response);
+				}
+
+				// The plugin has another answer for the subscriber's own user ID, but is not asked: that one matches
+				$this->assertStatus(200, $this->downloadRestrictedFileWithDlid($subscriber . ':' . $secondary));
+			}
+		);
+	}
+
+	/**
+	 * A Download ID with a resolved user ID identifies its owner, whose access still decides.
+	 *
+	 * @return  void
+	 * @since   7.5.3
+	 */
+	public function testResolvedUserWithoutAccessIsIdentifiedButRefused(): void
+	{
+		$itemId = static::$fixtures->itemId('restrictedFile');
+		$client = static::$fixtures->userId('client');
+		$dlid   = str_repeat('c', 32);
+
+		$labelId = $this->db()->insert('#__ars_dlidlabels', [
+			'user_id'   => $client,
+			'primary'   => 0,
+			'title'     => 'Issued on another site',
+			'dlid'      => $dlid,
+			'published' => 1,
+		]);
+
+		try
+		{
+			$this->withResolverPlugin(
+				['900005' => $client],
+				function () use ($dlid, $itemId, $client) {
+					$response = $this->downloadRestrictedFileWithDlid('900005:' . $dlid);
+
+					$this->assertRefused($this->guest(), $response, 'A resolved user without access could download.');
+					$this->assertSame(
+						$client,
+						(int) $this->db()->value(
+							'SELECT `user_id` FROM `#__ars_log` WHERE `item_id` = ? ORDER BY `id` DESC LIMIT 1',
+							[$itemId]
+						),
+						'The refusal was not logged against the resolved user.'
+					);
+				}
+			);
+		}
+		finally
+		{
+			$this->db()->query('DELETE FROM `#__ars_dlidlabels` WHERE `id` = ?', [$labelId]);
+		}
+	}
+
+	/**
 	 * A Download ID does not leak a category the owning user cannot see. The subscriber's Download ID
 	 * authorises `restrictedFile` (Subscribers view level) but must not reach into `secretFile`
 	 * (Secret view level, which the subscriber does not hold).
@@ -397,6 +512,97 @@ class DownloadIdTest extends AbstractE2ETestCase
 		finally
 		{
 			$this->resizeFile($path, $originalSize);
+		}
+	}
+
+	/**
+	 * Run a test with a plugin installed which answers `onARSResolveDownloadID` from a list.
+	 *
+	 * @param   array     $userIds  User ID in the request => the user ID the plugin answers with.
+	 * @param   callable  $test     The test to run.
+	 *
+	 * @return  void
+	 * @since   7.5.3
+	 */
+	private function withResolverPlugin(array $userIds, callable $test): void
+	{
+		$group  = static::$config->getSiteRoot() . '/plugins/ars';
+		$plugin = $group . '/e2eresolver';
+
+		$this->assertDirectoryDoesNotExist($group, 'The site already has a plugin in the ars group.');
+		mkdir($plugin . '/services', 0777, true);
+
+		// One class without a name, so that Joomla's namespace map does not have to know the plugin
+		file_put_contents($plugin . '/services/provider.php', <<<'PHP'
+			<?php
+			defined('_JEXEC') || die;
+
+			use Akeeba\Component\ARS\Site\Event\ResolveDownloadIDEvent;
+			use Joomla\CMS\Extension\PluginInterface;
+			use Joomla\CMS\Plugin\CMSPlugin;
+			use Joomla\CMS\Plugin\PluginHelper;
+			use Joomla\DI\Container;
+			use Joomla\DI\ServiceProviderInterface;
+			use Joomla\Event\SubscriberInterface;
+
+			return new class implements ServiceProviderInterface {
+				public function register(Container $container)
+				{
+					$container->set(
+						PluginInterface::class,
+						fn() => new class ((array) PluginHelper::getPlugin('ars', 'e2eresolver')) extends CMSPlugin implements SubscriberInterface {
+							public static function getSubscribedEvents(): array
+							{
+								return ['onARSResolveDownloadID' => 'resolve'];
+							}
+
+							public function resolve(ResolveDownloadIDEvent $event): void
+							{
+								$userId = $this->params->get('u' . $event->getUserId());
+
+								if ($userId !== null)
+								{
+									$event->resolveTo((int) $userId);
+								}
+							}
+						}
+					);
+				}
+			};
+			PHP
+		);
+
+		$params = [];
+
+		foreach ($userIds as $sent => $userId)
+		{
+			$params['u' . $sent] = $userId;
+		}
+
+		$extensionId = $this->db()->insert('#__extensions', [
+			'name'           => 'plg_ars_e2eresolver',
+			'type'           => 'plugin',
+			'element'        => 'e2eresolver',
+			'folder'         => 'ars',
+			'client_id'      => 0,
+			'enabled'        => 1,
+			'access'         => 1,
+			'manifest_cache' => '{}',
+			'params'         => json_encode($params),
+			'custom_data'    => '',
+		]);
+
+		try
+		{
+			$test();
+		}
+		finally
+		{
+			$this->db()->query('DELETE FROM `#__extensions` WHERE `extension_id` = ?', [$extensionId]);
+			unlink($plugin . '/services/provider.php');
+			rmdir($plugin . '/services');
+			rmdir($plugin);
+			rmdir($group);
 		}
 	}
 

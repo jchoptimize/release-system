@@ -15,6 +15,7 @@ use Akeeba\Component\ARS\Administrator\Mixin\RunPluginsTrait;
 use Akeeba\Component\ARS\Administrator\Mixin\TableAssertionTrait;
 use Akeeba\Component\ARS\Administrator\Table\CategoryTable;
 use Akeeba\Component\ARS\Administrator\Table\ItemTable;
+use Akeeba\Component\ARS\Site\Event\ResolveDownloadIDEvent;
 use AllowDynamicProperties;
 use Exception;
 use finfo;
@@ -224,6 +225,40 @@ class ItemModel extends BaseDatabaseModel
 			$downloadId = $parts[1];
 		}
 
+		try
+		{
+			$matchingRecord = $this->findDownloadID($downloadId, $user_id);
+
+			if (empty($matchingRecord) && !empty($user_id))
+			{
+				$user_id        = $this->resolveDownloadIDUser($user_id, $downloadId);
+				$matchingRecord = empty($user_id) ? null : $this->findDownloadID($downloadId, $user_id);
+			}
+
+			$this->assertNotEmpty($matchingRecord, 'Unknown Download ID');
+			$this->assertNotEmpty($matchingRecord->dlid ?? '', 'Invalid Download ID record');
+			$this->assert(empty($user_id) || ($user_id == ($matchingRecord->user_id ?? 0)), 'Invalid User ID');
+			$this->assert($downloadId == ($matchingRecord->dlid ?? ''), 'Invalid Download ID');
+
+		}
+		catch (Exception $e)
+		{
+			throw new Exception('Invalid Download ID', 403);
+		}
+
+		return Factory::getContainer()->get(UserFactoryInterface::class)->loadUserById($matchingRecord->user_id);
+	}
+
+	/**
+	 * Find a published Download ID: a user's add-on one, or a primary one if there is no user ID.
+	 *
+	 * @param   string    $downloadId  The Download ID, without the user ID
+	 * @param   int|null  $user_id     The user an add-on Download ID must belong to
+	 *
+	 * @return  object|null
+	 */
+	private function findDownloadID(string $downloadId, ?int $user_id): ?object
+	{
 		$isPrimary = empty($user_id) ? 1 : 0;
 		$db        = $this->getDatabase();
 		$query     = DbQuery::create($db)
@@ -242,22 +277,26 @@ class ItemModel extends BaseDatabaseModel
 				->bind(':user_id', $user_id);
 		}
 
-		try
-		{
-			$matchingRecord = $db->setQuery($query)->loadObject() ?: null;
+		return $db->setQuery($query)->loadObject() ?: null;
+	}
 
-			$this->assertNotEmpty($matchingRecord, 'Unknown Download ID');
-			$this->assertNotEmpty($matchingRecord->dlid ?? '', 'Invalid Download ID record');
-			$this->assert(empty($user_id) || ($user_id == ($matchingRecord->user_id ?? 0)), 'Invalid User ID');
-			$this->assert($downloadId == ($matchingRecord->dlid ?? ''), 'Invalid Download ID');
+	/**
+	 * Ask the plugins which user the user ID of an unknown add-on Download ID stands for.
+	 *
+	 * @param   int     $user_id     The user ID sent with the Download ID
+	 * @param   string  $downloadId  The Download ID, without the user ID
+	 *
+	 * @return  int|null  The user's ID on this site; NULL if no plugin knows
+	 */
+	private function resolveDownloadIDUser(int $user_id, string $downloadId): ?int
+	{
+		$dispatcher = Factory::getApplication()->getDispatcher();
+		PluginHelper::importPlugin('ars', null, true, $dispatcher);
 
-		}
-		catch (Exception $e)
-		{
-			throw new Exception('Invalid Download ID', 403);
-		}
+		$event = new ResolveDownloadIDEvent($user_id, $downloadId);
+		$dispatcher->dispatch($event->getName(), $event);
 
-		return Factory::getContainer()->get(UserFactoryInterface::class)->loadUserById($matchingRecord->user_id);
+		return $event->getResolvedUserId();
 	}
 
 	/**

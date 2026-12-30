@@ -52,3 +52,11 @@ logs out a Download ID login, and answers with that status (anything outside 400
 `text/plain`, never with the `no_access_url` redirect: update clients follow redirects and would try to install the
 page. `respondRefused()` ends the request with `close()`, which exits, so it must log out itself: the `finally` in
 `download()` does not run after exit. Keep the message short and free of markup.
+
+`onARSResolveDownloadID` (`Site\Event\ResolveDownloadIDEvent`) is raised by `Site\Model\ItemModel::getUserFromDownloadID()`
+when no published add-on Download ID matches the `userid:downloadid` in the request, never for a primary one. Its getters
+are `getUserId()` (as sent) and `getDownloadId()`. A plugin that knows which user that ID stands for on this site calls
+`resolveTo(int $userId)`, which stops propagation, and ARS runs its own lookup again as that user. So a plugin can only
+correct the user ID: a revoked Download ID, or another user's, stays refused. It exists for users moved here from another
+site under new IDs, whose sites still send the old one (jch-optimize.net's plugin is `plg_ars_jchimportedusers`, in
+`../tmpl_g5-jchoptimize`). Keep the knowledge of any other extension in the plugin, not in ARS.

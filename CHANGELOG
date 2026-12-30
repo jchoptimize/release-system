@@ -2,6 +2,7 @@
 Akeeba Release System 7.5.3
 ================================================================================
 + onARSBeforeDownload plugin event, which can refuse a download with an HTTP status and a plain-text message
++ onARSResolveDownloadID plugin event, which can correct the user ID of an unknown add-on Download ID
 + Joomla changelogs: a plain-text Changelog per release, served as Joomla changelog XML and linked from XML update streams with <changelogurl>
 + BleedingEdge releases store the CHANGELOG section they are built from as their Changelog
 ~ BleedingEdge release notes: ! is now a security entry, ^ a note, and $ a language change
